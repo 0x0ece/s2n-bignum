@@ -1971,7 +1971,10 @@ let x86_VPSLLQ = new_definition
   `x86_VPSLLQ dest src imm8 (s:x86state) =
       let (x:N word) = read src s in
       let count = val (read imm8 s) in
-      if dimindex(:N) = 256 then
+      if dimindex(:N) = 512 then
+        let res:(512)word = usimd8 (\z. word_shl z count) (word_zx x) in
+        (dest := (word_zx res):N word) s
+      else if dimindex(:N) = 256 then
         let res:(256)word = usimd4 (\z. word_shl z count) (word_zx x) in
         (dest := (word_zx res):N word) s
       else
@@ -2090,6 +2093,21 @@ let x86_VEXTRACTI128 = new_definition
     let res = word_subword x (128 * sel, 128) in
     (dest := res) s`;;
 
+let x86_VINSERTI64x4 = new_definition
+ `x86_VINSERTI64x4 dest src1 src2 imm8 (s:x86state) =
+    let x:(512)word = read src1 s
+    and w:int256 = read src2 s
+    and sel = val(read imm8 s:byte) MOD 2 in
+    let res = word_insert x (256 * sel,256) w in
+    (dest := res) s`;;
+
+let x86_VEXTRACTI64x4 = new_definition
+ `x86_VEXTRACTI64x4 dest src imm8 (s:x86state) =
+    let x:(512)word = read src s
+    and sel = val(read imm8 s:byte) MOD 2 in
+    let res = word_subword x (256 * sel, 256) in
+    (dest := res) s`;;
+
 let x86_VPSHUFB = new_definition
   `x86_VPSHUFB dest src1 src2 (s:x86state) =
       let x:N word = read src1 s
@@ -2178,11 +2196,28 @@ let x86_VPSRLD = new_definition
         (dest := (word_zx res):N word) s`;;
 
 (* Only VPSRLQ version where shift count is an immediate value is supported *)
+let x86_VPROLQ = new_definition
+  `x86_VPROLQ dest src imm8 (s:x86state) =
+      let (x:N word) = read src s in
+      let count = val (read imm8 s) in
+      if dimindex(:N) = 512 then
+        let res:(512)word = usimd8 (\z. word_rol z count) (word_zx x) in
+        (dest := (word_zx res):N word) s
+      else if dimindex(:N) = 256 then
+        let res:(256)word = usimd4 (\z. word_rol z count) (word_zx x) in
+        (dest := (word_zx res):N word) s
+      else
+        let res:(128)word = usimd2 (\z. word_rol z count) (word_zx x) in
+        (dest := (word_zx res):N word) s`;;
+
 let x86_VPSRLQ = new_definition
   `x86_VPSRLQ dest src imm8 (s:x86state) =
       let (x:N word) = read src s in
       let count = val (read imm8 s) in
-      if dimindex(:N) = 256 then
+      if dimindex(:N) = 512 then
+        let res:(512)word = usimd8 (\z. word_ushr z count) (word_zx x) in
+        (dest := (word_zx res):N word) s
+      else if dimindex(:N) = 256 then
         let res:(256)word = usimd4 (\z. word_ushr z count) (word_zx x) in
         (dest := (word_zx res):N word) s
       else
@@ -2373,6 +2408,10 @@ let GPR = define
 
 (*** The zero-top-on-write behavior when VEX-encoded, which we assume ***)
 
+let SIMD512 = define
+ `SIMD512 (Simdreg reg Full_512) =
+        simdregisters :> element reg`;;
+
 let SIMD256 = define
  `SIMD256 (Simdreg reg Lower_256) =
       simdregisters :> element reg :> zerotop_256`;;
@@ -2403,6 +2442,13 @@ let bsid_semantics = define
 (* Note: this is in 64-bit mode only. Of course things are different in      *)
 (* other modes; particularly the "zerotop" stuff does not apply then.        *)
 (* ------------------------------------------------------------------------- *)
+
+let OPERAND512 = define
+ `OPERAND512 (Simdregister r) s =
+        (if simdregister_size r = 512 then SIMD512 r else ARB) /\
+  OPERAND512 (Memop w ea) s =
+       (if w = Word512 then memory :> bytes512 (bsid_semantics ea s)
+        else ARB)`;;
 
 let OPERAND256 = define
  `OPERAND256 (Simdregister r) s =
@@ -2470,6 +2516,10 @@ let aligned_OPERAND128 = define
 let aligned_OPERAND256 = define
  `(aligned_OPERAND256 (Simdregister r) s <=> T) /\
   (aligned_OPERAND256 (Memop w ea) s <=> aligned 32 (bsid_semantics ea s))`;;
+
+let aligned_OPERAND512 = define
+ `(aligned_OPERAND512 (Simdregister r) s <=> T) /\
+  (aligned_OPERAND512 (Memop w ea) s <=> aligned 64 (bsid_semantics ea s))`;;
 
 (* ------------------------------------------------------------------------- *)
 (* Stating assumptions about instruction decoding                            *)
@@ -3180,7 +3230,10 @@ let x86_execute = define
         (add_load_event src s ,,
          add_store_event dest s ,,
         (\s. match operand_size dest with
-          256 -> if aligned_OPERAND256 src s /\ aligned_OPERAND256 dest s
+          512 -> if aligned_OPERAND512 src s /\ aligned_OPERAND512 dest s
+                then x86_VMOVDQA (OPERAND512 dest s) (OPERAND512 src s) s
+                else (\s'. F)
+        | 256 -> if aligned_OPERAND256 src s /\ aligned_OPERAND256 dest s
                 then x86_VMOVDQA (OPERAND256 dest s) (OPERAND256 src s) s
                 else (\s'. F)
         | 128 -> if aligned_OPERAND128 src s /\ aligned_OPERAND128 dest s
@@ -3189,7 +3242,8 @@ let x86_execute = define
     | VMOVDQU dest src ->
         (add_load_event src s ,, add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VMOVDQU (OPERAND256 dest s) (OPERAND256 src s) s
+          512 -> x86_VMOVDQU (OPERAND512 dest s) (OPERAND512 src s) s
+        | 256 -> x86_VMOVDQU (OPERAND256 dest s) (OPERAND256 src s) s
         | 128 -> x86_VMOVDQU (OPERAND128 dest s) (OPERAND128 src s) s))) s
     | VMOVSHDUP dest src ->
         (add_load_event src s ,, add_store_event dest s ,,
@@ -3253,7 +3307,10 @@ let x86_execute = define
     | VPBROADCASTQ dest src ->
         (add_load_event src s ,, add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> (match operand_size src with
+          512 -> (match operand_size src with
+                    128 -> x86_VPBROADCASTQ (OPERAND512 dest s) (OPERAND128 src s)
+                  |  64 -> x86_VPBROADCASTQ (OPERAND512 dest s) (OPERAND64 src s))
+         | 256 -> (match operand_size src with
                     128 -> x86_VPBROADCASTQ (OPERAND256 dest s) (OPERAND128 src s)
                   |  64 -> x86_VPBROADCASTQ (OPERAND256 dest s) (OPERAND64 src s))
          | 128 -> (match operand_size src with
@@ -3318,9 +3375,17 @@ let x86_execute = define
          add_store_event dest s ,,
        (\s. x86_VINSERTI128 (OPERAND256 dest s) (OPERAND256 src1 s) (OPERAND128 src2 s)
                        (OPERAND8 imm8 s) s)) s
+    | VINSERTI64x4 dest src1 src2 imm8 ->
+       (add_load_event src1 s ,, add_load_event src2 s ,,
+         add_store_event dest s ,,
+       (\s. x86_VINSERTI64x4 (OPERAND512 dest s) (OPERAND512 src1 s) (OPERAND256 src2 s)
+                       (OPERAND8 imm8 s) s)) s
     | VEXTRACTI128 dest src imm8 ->
        (add_load_event src s ,, add_store_event dest s ,,
        (\s. x86_VEXTRACTI128 (OPERAND128 dest s) (OPERAND256 src s) (OPERAND8 imm8 s) s)) s
+    | VEXTRACTI64x4 dest src imm8 ->
+       (add_load_event src s ,, add_store_event dest s ,,
+       (\s. x86_VEXTRACTI64x4 (OPERAND256 dest s) (OPERAND512 src s) (OPERAND8 imm8 s) s)) s
     | VPACKUSWB dest src1 src2 ->
         (add_load_event src1 s ,, add_load_event src2 s ,,
          add_store_event dest s ,,
@@ -3420,9 +3485,20 @@ let x86_execute = define
     | VPSLLQ dest src imm8 ->
         (add_load_event src s ,, add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPSLLQ (OPERAND256 dest s) (OPERAND256 src s)
+          512 -> x86_VPSLLQ (OPERAND512 dest s) (OPERAND512 src s)
+                            (OPERAND8 imm8 s)
+        | 256 -> x86_VPSLLQ (OPERAND256 dest s) (OPERAND256 src s)
                             (OPERAND8 imm8 s)
         | 128 -> x86_VPSLLQ (OPERAND128 dest s) (OPERAND128 src s)
+                            (OPERAND8 imm8 s)) s)) s
+    | VPROLQ dest src imm8 ->
+        (add_load_event src s ,, add_store_event dest s ,,
+        (\s. (match operand_size dest with
+          512 -> x86_VPROLQ (OPERAND512 dest s) (OPERAND512 src s)
+                            (OPERAND8 imm8 s)
+        | 256 -> x86_VPROLQ (OPERAND256 dest s) (OPERAND256 src s)
+                            (OPERAND8 imm8 s)
+        | 128 -> x86_VPROLQ (OPERAND128 dest s) (OPERAND128 src s)
                             (OPERAND8 imm8 s)) s)) s
     | VPSLLW dest src imm8 ->
         (add_load_event src s ,, add_store_event dest s ,,
@@ -3487,7 +3563,9 @@ let x86_execute = define
     | VPSRLQ dest src imm8 ->
         (add_load_event src s ,, add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPSRLQ (OPERAND256 dest s) (OPERAND256 src s)
+          512 -> x86_VPSRLQ (OPERAND512 dest s) (OPERAND512 src s)
+                            (OPERAND8 imm8 s)
+        | 256 -> x86_VPSRLQ (OPERAND256 dest s) (OPERAND256 src s)
                             (OPERAND8 imm8 s)
         | 128 -> x86_VPSRLQ (OPERAND128 dest s) (OPERAND128 src s)
                             (OPERAND8 imm8 s)) s)) s
@@ -3503,7 +3581,9 @@ let x86_execute = define
         (add_load_event src1 s ,, add_load_event src2 s ,,
          add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPXOR (OPERAND256 dest s) (OPERAND256 src1 s)
+          512 -> x86_VPXOR (OPERAND512 dest s) (OPERAND512 src1 s)
+                           (OPERAND512 src2 s)
+        | 256 -> x86_VPXOR (OPERAND256 dest s) (OPERAND256 src1 s)
                            (OPERAND256 src2 s)
         | 128 -> x86_VPXOR (OPERAND128 dest s) (OPERAND128 src1 s)
                            (OPERAND128 src2 s)) s)) s
@@ -3511,7 +3591,9 @@ let x86_execute = define
         (add_load_event src1 s ,, add_load_event src2 s ,,
          add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPAND (OPERAND256 dest s) (OPERAND256 src1 s)
+          512 -> x86_VPAND (OPERAND512 dest s) (OPERAND512 src1 s)
+                           (OPERAND512 src2 s)
+        | 256 -> x86_VPAND (OPERAND256 dest s) (OPERAND256 src1 s)
                            (OPERAND256 src2 s)
         | 128 -> x86_VPAND (OPERAND128 dest s) (OPERAND128 src1 s)
                            (OPERAND128 src2 s)) s)) s
@@ -3519,7 +3601,9 @@ let x86_execute = define
         (add_load_event src1 s ,, add_load_event src2 s ,,
          add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPANDN (OPERAND256 dest s) (OPERAND256 src1 s)
+          512 -> x86_VPANDN (OPERAND512 dest s) (OPERAND512 src1 s)
+                           (OPERAND512 src2 s)
+        | 256 -> x86_VPANDN (OPERAND256 dest s) (OPERAND256 src1 s)
                            (OPERAND256 src2 s)
         | 128 -> x86_VPANDN (OPERAND128 dest s) (OPERAND128 src1 s)
                            (OPERAND128 src2 s)) s)) s
@@ -3527,7 +3611,8 @@ let x86_execute = define
         (add_load_event src1 s ,, add_load_event src2 s ,,
          add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPOR (OPERAND256 dest s) (OPERAND256 src1 s) (OPERAND256 src2 s)
+          512 -> x86_VPOR (OPERAND512 dest s) (OPERAND512 src1 s) (OPERAND512 src2 s)
+        | 256 -> x86_VPOR (OPERAND256 dest s) (OPERAND256 src1 s) (OPERAND256 src2 s)
         | 128 -> x86_VPOR (OPERAND128 dest s) (OPERAND128 src1 s) (OPERAND128 src2 s)) s)) s
     | VPSRAD dest src imm8 ->
         (add_load_event src s ,, add_store_event dest s ,,
@@ -3538,13 +3623,15 @@ let x86_execute = define
         (add_load_event src1 s ,, add_load_event src2 s ,,
          add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPUNPCKHQDQ (OPERAND256 dest s) (OPERAND256 src1 s) (OPERAND256 src2 s)
+          512 -> x86_VPUNPCKHQDQ (OPERAND512 dest s) (OPERAND512 src1 s) (OPERAND512 src2 s)
+        | 256 -> x86_VPUNPCKHQDQ (OPERAND256 dest s) (OPERAND256 src1 s) (OPERAND256 src2 s)
         | 128 -> x86_VPUNPCKHQDQ (OPERAND128 dest s) (OPERAND128 src1 s) (OPERAND128 src2 s)) s)) s
     | VPUNPCKLQDQ dest src1 src2 ->
         (add_load_event src1 s ,, add_load_event src2 s ,,
          add_store_event dest s ,,
         (\s. (match operand_size dest with
-          256 -> x86_VPUNPCKLQDQ (OPERAND256 dest s) (OPERAND256 src1 s) (OPERAND256 src2 s)
+          512 -> x86_VPUNPCKLQDQ (OPERAND512 dest s) (OPERAND512 src1 s) (OPERAND512 src2 s)
+        | 256 -> x86_VPUNPCKLQDQ (OPERAND256 dest s) (OPERAND256 src1 s) (OPERAND256 src2 s)
         | 128 -> x86_VPUNPCKLQDQ (OPERAND128 dest s) (OPERAND128 src1 s) (OPERAND128 src2 s)) s)) s
     | XCHG dest src ->
         (add_load_event src s ,, add_load_event dest s ,,
@@ -4383,6 +4470,7 @@ let x86_VPSHUFB_ALT = EXPAND_SIMD_RULE x86_VPSHUFB;;
 let x86_VPSLLD_ALT = EXPAND_SIMD_RULE x86_VPSLLD;;
 let x86_VPSLLVD_ALT = EXPAND_SIMD_RULE x86_VPSLLVD;;
 let x86_VPSLLQ_ALT = EXPAND_SIMD_RULE x86_VPSLLQ;;
+let x86_VPROLQ_ALT = EXPAND_SIMD_RULE x86_VPROLQ;;
 let x86_VPSLLW_ALT = EXPAND_SIMD_RULE x86_VPSLLW;;
 let x86_VPSUBD_ALT = EXPAND_SIMD_RULE x86_VPSUBD;;
 let x86_VPSUBW_ALT = EXPAND_SIMD_RULE x86_VPSUBW;;
@@ -4418,6 +4506,7 @@ let X86_OPERATION_CLAUSES =
     x86_STC; x86_STD; x86_SUB_ALT; x86_TEST; x86_TZCNT; x86_XCHG; x86_XOR;
     (*** AVX2 instructions ***)
     x86_VPADDD_ALT; x86_VPADDQ_ALT; x86_VPADDW_ALT; x86_VPMULHRSW_ALT; x86_VPMULHW_ALT; x86_VPINSRD; x86_VPINSRQ; x86_VPINSRW; x86_VINSERTI128; x86_VEXTRACTI128;
+    x86_VINSERTI64x4; x86_VEXTRACTI64x4; x86_VPROLQ_ALT;
     x86_VPEXTRD; x86_VPEXTRQ; x86_VPEXTRW; x86_VPMULLD_ALT; x86_VPMULLW_ALT; x86_VPSUBD_ALT; x86_VPSUBW_ALT; x86_VPXOR;
     x86_VPAND; x86_VPANDN; x86_VPOR; x86_VPSRAD_ALT; x86_VPSRAW_ALT; x86_VPSRLD_ALT; x86_VPSRLDQ_ALT; x86_VPSRLVD_ALT; x86_VPSRLVQ_ALT; x86_VPSRLQ_ALT;
     x86_VPSRLW_ALT; x86_VPBROADCASTD_ALT; x86_VPSLLD_ALT; x86_VPSLLVD_ALT; x86_VPSLLQ_ALT; x86_VPSLLW_ALT;

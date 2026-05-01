@@ -276,6 +276,73 @@ let vexL_size = define
  `vexL_size F = Lower_128 /\
   vexL_size T = Lower_256`;;
 
+(* ------------------------------------------------------------------------- *)
+(* EVEX prefix (4-byte) parsing.  Restricted form: requires R'=1, V'=1,      *)
+(* z=0, b=0, aaa=0 (no register extension into zmm16-31, no masking, no      *)
+(* broadcast/rounding).  This is enough for the keccak4_avx512a /            *)
+(* keccak8_avx512a lifts which only use zmm0-15 unmasked.                    *)
+(* ------------------------------------------------------------------------- *)
+
+let EVEX_LL_INDUCTION,EVEX_LL_RECURSION = define_type
+ "EVEX_LL = EVEX_128 | EVEX_256 | EVEX_512";;
+
+let read_EVEX_LL = new_definition `read_EVEX_LL (ll:2 word) =
+  bitmatch ll with
+  | [0b00:2] -> SOME EVEX_128
+  | [0b01:2] -> SOME EVEX_256
+  | [0b10:2] -> SOME EVEX_512
+  | _ -> NONE`;;
+
+let evexLL_size = define
+ `evexLL_size EVEX_128 = Lower_128 /\
+  evexLL_size EVEX_256 = Lower_256 /\
+  evexLL_size EVEX_512 = Full_512`;;
+
+(* 2-bit opcode-map field of the EVEX prefix.  Same domain as read_VEXM
+   but takes 2 bits directly so we don't need a word_zx around the 2-bit
+   field extracted by a bitmatch.  (READ_VEXM_CONV doesn't see through
+   word_zx.) *)
+let read_EVEX_M = new_definition `read_EVEX_M (m:2 word) =
+  bitmatch m with
+  | [0b01:2] -> SOME VEXM_0F
+  | [0b10:2] -> SOME VEXM_0F38
+  | [0b11:2] -> SOME VEXM_0F3A
+  | _ -> NONE`;;
+
+(* Read 3 EVEX payload bytes (after the 0x62 prefix byte) and produce the
+   same shape as read_VEX: (rex, opcode-map, vvvv, length, pfxs).  Returns
+   NONE if the prefix uses any of the AVX-512 features we don't model
+   (masking, broadcast, R'/V' extensions).
+
+   Implementation note: bitmatches must be TOTAL for the symbolic evaluator
+   that powers DECODE_CONV — a `_ -> NONE` fallback combined with literal
+   bit constraints in the matched pattern trips the >>= evaluator at
+   conv-build time.  So we destructure each byte with a single
+   "all-fields" pattern and check the AVX-512-feature constraints with
+   ordinary equality guards on the extracted fields. *)
+let read_EVEX = define
+ `!l. read_EVEX l =
+   read_byte l >>= \(p0,l).
+   read_byte l >>= \(p1,l).
+   read_byte l >>= \(p2,l).
+   (bitmatch p0 with
+    | [rxb:3; rp:1; mhi:2; mm:2] ->
+      bitmatch p1 with
+      | [w; v:4; vp:1; pp:2] ->
+        bitmatch p2 with
+        | [zbit:1; ll:2; bcst:1; vpp:1; aaa:3] ->
+          (if rp = (word 1:1 word) /\
+              mhi = (word 0:2 word) /\
+              vp = (word 1:1 word) /\
+              zbit = (word 0:1 word) /\
+              bcst = (word 0:1 word) /\
+              vpp = (word 1:1 word) /\
+              aaa = (word 0:3 word) then
+             read_VEXM (word_zx (mm:2 word):5 word) >>= \m.
+             read_EVEX_LL ll >>= \ll.
+             SOME((SOME(rex_reg w (word_not rxb)), m, word_not v, ll, read_VEXP pp), l)
+           else NONE))`;;
+
 let decode_condition = new_definition
  `decode_condition (n:4 word) =
   match val n with
@@ -1123,6 +1190,138 @@ let decode_aux = new_definition `!pfxs rex l. decode_aux pfxs rex l =
            | _ -> NONE)
         | _ -> NONE)
     | _ -> NONE)
+  | [0x62:8] -> if has_pfxs pfxs then NONE else
+    if is_some rex then NONE else
+    read_byte l >>= \(p0,l).
+    read_byte l >>= \(p1,l).
+    read_byte l >>= \(p2,l).
+    (bitmatch p0 with
+     | [rxb:3; rp:1; mhi:2; mm:2] ->
+       bitmatch p1 with
+       | [w; v:4; vp:1; pp:2] ->
+         bitmatch p2 with
+         | [zbit:1; ll:2; bcst:1; vpp:1; aaa:3] ->
+           if rp = (word 1:1 word) /\
+              mhi = (word 0:2 word) /\
+              vp = (word 1:1 word) /\
+              zbit = (word 0:1 word) /\
+              bcst = (word 0:1 word) /\
+              vpp = (word 1:1 word) /\
+              aaa = (word 0:3 word) then
+             read_EVEX_M mm >>= \m.
+             read_EVEX_LL ll >>= \ll.
+             (let rex = SOME (rex_reg w (word_not rxb)) in
+              let v = word_not v in
+              let pfxs = read_VEXP pp in
+              let sz = evexLL_size ll in
+    (match m with
+      VEXM_0F ->
+        read_byte l >>= \(b,l).
+        (bitmatch b with
+        | [0x6c:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VPUNPCKLQDQ (mmreg reg sz) (mmreg v sz) (simd_of_RM sz rm),l)
+           | _ -> NONE)
+        | [0x6d:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VPUNPCKHQDQ (mmreg reg sz) (mmreg v sz) (simd_of_RM sz rm),l)
+           | _ -> NONE)
+        | [0x6f:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (F, RepZ, SG0) -> SOME (VMOVDQU (mmreg reg sz) (simd_of_RM sz rm),l)
+           | _ -> NONE)
+        | [0x72:8] ->
+          read_ModRM rex l >>= (\((reg,rm),l).
+            match rm with
+            | RM_reg _ ->
+              read_imm Byte l >>= (\(imm8,l).
+              (let r3:3 word = word_zx reg in
+               match pfxs with
+               | (T, Rep0, SG0) ->
+                 (bitmatch r3 with
+                 | [0b001:3] -> SOME (VPROLQ (mmreg v sz) (simd_of_RM sz rm) imm8,l)
+                 | _ -> NONE)
+               | _ -> NONE))
+            | _ -> NONE)
+        | [0x73:8] ->
+          read_ModRM rex l >>= (\((reg,rm),l).
+            match rm with
+            | RM_reg _ ->
+              read_imm Byte l >>= (\(imm8,l).
+              (let r3:3 word = word_zx reg in
+               match pfxs with
+               | (T, Rep0, SG0) ->
+                 (bitmatch r3 with
+                 | [0b010:3] -> SOME (VPSRLQ (mmreg v sz) (simd_of_RM sz rm) imm8,l)
+                 | [0b110:3] -> SOME (VPSLLQ (mmreg v sz) (simd_of_RM sz rm) imm8,l)
+                 | _ -> NONE)
+               | _ -> NONE))
+            | _ -> NONE)
+        | [0x7f:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (F, RepZ, SG0) -> SOME (VMOVDQU (simd_of_RM sz rm) (mmreg reg sz),l)
+           | _ -> NONE)
+        | [0xdb:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VPAND (mmreg reg sz) (mmreg v sz) (simd_of_RM sz rm),l)
+           | _ -> NONE)
+        | [0xdf:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VPANDN (mmreg reg sz) (mmreg v sz) (simd_of_RM sz rm),l)
+           | _ -> NONE)
+        | [0xeb:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VPOR (mmreg reg sz) (mmreg v sz) (simd_of_RM sz rm),l)
+           | _ -> NONE)
+        | [0xef:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VPXOR (mmreg reg sz) (mmreg v sz) (simd_of_RM sz rm),l)
+           | _ -> NONE)
+        | _ -> NONE)
+      | VEXM_0F38 ->
+        read_byte l >>= \(b,l).
+        (bitmatch b with
+        | [0x59:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           let sop = if is_memop rm then operand_of_RM Full_64 rm
+                     else simd_of_RM Lower_128 rm in
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VPBROADCASTQ (mmreg reg sz) sop,l)
+           | _ -> NONE)
+        | _ -> NONE)
+      | VEXM_0F3A ->
+        read_byte l >>= \(b,l).
+        (bitmatch b with
+        | [0x3a:8] ->
+          (read_ModRM rex l >>= \((reg,rm),l).
+           read_imm Byte l >>= \(imm8,l).
+           let dest = mmreg reg sz in
+           let src1 = mmreg v sz in
+           let src2 = simd_of_RM Lower_256 rm in
+           match pfxs with
+           | (T, Rep0, SG0) -> SOME (VINSERTI64x4 dest src1 src2 imm8, l)
+           | _ -> NONE)
+        | [0x3b:8] ->
+          (if word_not v = (word 0b1111:4 word) then
+            (read_ModRM rex l >>= \((reg,rm),l).
+             read_imm Byte l >>= \(imm8,l).
+             let src = mmreg reg sz in
+             let dest = simd_of_RM Lower_256 rm in
+             match pfxs with
+             | (T, Rep0, SG0) -> SOME (VEXTRACTI64x4 dest src imm8, l)
+             | _ -> NONE)
+           else NONE)
+        | _ -> NONE)
+      | _ -> NONE))
+           else NONE)
   | [0b1100011:7; v] -> if has_unhandled_pfxs pfxs then NONE else
     let sz = op_size_W rex v pfxs in
     read_opcode_ModRM_operand rex sz l >>= \((opc,rm),l).
@@ -1289,6 +1488,26 @@ let READ_VEXP_CONV =
     (try pths.(Num.int_of_num (dest_numeral n))
     with Invalid_argument _ -> failwith "READ_VEXP_CONV")
   | _ -> failwith "READ_VEXP_CONV";;
+
+let READ_EVEX_LL_CONV =
+  let pths = Array.init 3 (fun i ->
+    let n = mk_comb (`word:num->2 word`, mk_numeral (num i)) in
+    CONV_RULE (RAND_CONV BITMATCH_CONV) (SPEC n read_EVEX_LL)) in
+  function
+  | Comb(Const("read_EVEX_LL",_),Comb(Const("word",_),n)) ->
+    (try pths.(Num.int_of_num (dest_numeral n))
+    with Invalid_argument _ -> failwith "READ_EVEX_LL_CONV")
+  | _ -> failwith "READ_EVEX_LL_CONV";;
+
+let READ_EVEX_M_CONV =
+  let pths = Array.init 3 (fun i ->
+    let n = mk_comb (`word:num->2 word`, mk_numeral (num (i+1))) in
+    CONV_RULE (RAND_CONV BITMATCH_CONV) (SPEC n read_EVEX_M)) in
+  function
+  | Comb(Const("read_EVEX_M",_),Comb(Const("word",_),n)) ->
+    (try pths.(Num.int_of_num (dest_numeral n) - 1)
+    with Invalid_argument _ -> failwith "READ_EVEX_M_CONV")
+  | _ -> failwith "READ_EVEX_M_CONV";;
 
 let DECODE_BT_CONV =
   let pths =
@@ -1585,6 +1804,15 @@ let VEXL_SIZE_CONV =
     with _ -> failwith "VEXL_SIZE_CONV")
   | _ -> failwith "VEXL_SIZE_CONV";;
 
+let EVEXLL_SIZE_CONV =
+  let pths = map (fun th -> rand (lhs (concl th)), th)
+    (CONJUNCTS evexLL_size) in
+  function
+  | Comb(Const("evexLL_size",_),v) ->
+    (try assoc v pths
+    with _ -> failwith "EVEXLL_SIZE_CONV")
+  | _ -> failwith "EVEXLL_SIZE_CONV";;
+
 let operand_of_RM = define
  `(!reg. operand_of_RM sz (RM_reg reg) = %(gpr_adjust reg sz)) /\
   (!ea. operand_of_RM sz (RM_mem ea) = Memop (to_wordsize sz) ea)`;;
@@ -1868,6 +2096,8 @@ let READ_SIB_CONV,READ_MODRM_CONV,READ_VEX_CONV,DECODE_CONV =
   and read_vex_func = (* overwritten below *)
     ref ((fun _ -> failwith "evaluate read_VEX failed"),
          (fun _ -> failwith "evaluate read_VEX failed"))
+  and read_evex_func = (* overwritten below *)
+    ref (fun _ -> failwith "evaluate read_EVEX failed")
   and decode_hi_func = (* overwritten below *)
     Array.make 8 (fun _ -> failwith "evaluate decode_hi failed"),
     Array.make 8 (fun _ -> failwith "evaluate decode_hi failed") in
@@ -1907,6 +2137,11 @@ let READ_SIB_CONV,READ_MODRM_CONV,READ_VEX_CONV,DECODE_CONV =
   | Comb(Comb(Const("read_VEX",_),Const("F",_)),l) ->
     snd !read_vex_func [l,`l:byte list`]
   | _ -> failwith "READ_VEX_CONV" in
+
+  let READ_EVEX_CONV = function
+  | Comb(Const("read_EVEX",_),l) ->
+    !read_evex_func [l,`l:byte list`]
+  | _ -> failwith "READ_EVEX_CONV" in
 
   let DECODE_HI_CONV = function
   | Comb(Comb(Comb(Comb(Comb(Comb(Const("decode_hi",_),x),v),sz),
@@ -2164,7 +2399,10 @@ let READ_SIB_CONV,READ_MODRM_CONV,READ_VEX_CONV,DECODE_CONV =
   | Comb(Comb(Const("read_ModRM",_),_),_) -> eval_opt t F READ_MODRM_CONV
   | Comb(Const("read_VEXM",_),_) -> eval_opt t F READ_VEXM_CONV
   | Comb((Const("read_VEXP",_) as f),a) -> eval_unary f a F READ_VEXP_CONV
+  | Comb(Const("read_EVEX_LL",_),_) -> eval_opt t F READ_EVEX_LL_CONV
+  | Comb(Const("read_EVEX_M",_),_) -> eval_opt t F READ_EVEX_M_CONV
   | Comb(Comb(Const("read_VEX",_),_),_) -> eval_opt t F READ_VEX_CONV
+  | Comb(Const("read_EVEX",_),_) -> eval_opt t F READ_EVEX_CONV
   | Comb(Comb(Comb(Comb((Comb(Comb(Const("decode_hi",_),_),_)
       as f),sz),opc),rm),l) ->
     log_step "decode_hi .. .. [ ] .. .. .." evaluate sz (fun th ->
@@ -2201,6 +2439,7 @@ let READ_SIB_CONV,READ_MODRM_CONV,READ_VEX_CONV,DECODE_CONV =
   | Comb(Const("Riprel",_) as f,a) -> eval_unary f a F ALL_CONV
   | Comb((Const("to_wordsize",_) as f),a) -> eval_unary f a F TO_WORDSIZE_CONV
   | Comb((Const("vexL_size",_) as f),a) -> eval_unary f a F VEXL_SIZE_CONV
+  | Comb((Const("evexLL_size",_) as f),a) -> eval_unary f a F EVEXLL_SIZE_CONV
   | Comb((Const("simd_to_wordsize",_) as f),a) -> eval_unary f a F SIMD_TO_WORDSIZE_CONV
   | Comb((Const("adx",_) as f),a) -> eval_unary f a F ADX_CONV
   | Comb((Const("is_memop",_) as f),a) -> eval_unary f a F IS_MEMOP_CONV
@@ -2312,6 +2551,10 @@ let READ_SIB_CONV,READ_MODRM_CONV,READ_VEX_CONV,DECODE_CONV =
       let th = SPEC_ALL th in
       evaluate (rhs (concl th)) (C INST o TRANS th) in
     read_vex_func := (fn `T` F_F fn `F`) (CONJ_PAIR read_VEX) in
+
+  let () =
+    let th = SPEC_ALL read_EVEX in
+    read_evex_func := evaluate (rhs (concl th)) (C INST o TRANS th) in
 
   let () =
     let fn x r =
@@ -2730,6 +2973,11 @@ let list_linear_read_VEX = (add_ll_opt o prove)
   MATCH_MP_TAC bool_INDUCT THEN CONJ_TAC THEN
   GEN_REWRITE_TAC RAND_CONV [GSYM ETA_AX] THEN
   REWRITE_TAC [read_VEX] THEN REPEAT LL_TAC);;
+
+let list_linear_read_EVEX = (add_ll_opt o prove)
+ (`list_linear_f read_EVEX`,
+  GEN_REWRITE_TAC RAND_CONV [GSYM ETA_AX] THEN
+  REWRITE_TAC [read_EVEX] THEN REPEAT LL_TAC);;
 
 let list_linear_decode_hi = (add_ll_opt o prove)
  (`!x v sz opc rm. list_linear_f (decode_hi x v sz opc rm)`,
